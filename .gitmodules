@@ -1,0 +1,6 @@
+[submodule "microxcaling"]
+	path = microxcaling
+	url = https://github.com/microsoft/microxcaling.git
+[submodule "lm_eval"]
+	path = lm_eval
+	url = https://github.com/EleutherAI/lm-evaluation-harness.git

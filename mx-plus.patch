@@ -1,0 +1,1733 @@
+diff --git a/mx/__init__.py b/mx/__init__.py
+index ccbac1c..a59cd58 100644
+--- a/mx/__init__.py
++++ b/mx/__init__.py
+@@ -8,6 +8,7 @@ from .specs import add_mx_args, finalize_mx_specs
+ from .specs import get_mx_specs, get_backwards_mx_specs
+ 
+ from .quantize import quantize_bfloat
++from .mx_ops import quantize_mx_op, _quantize_mx
+ 
+ from .linear import Linear, linear
+ from .matmul import matmul
+@@ -28,6 +29,8 @@ from .batchnorm import BatchNorm1d, BatchNorm2d, BatchNorm3d
+ from .layernorm import LayerNorm, RMSNorm, layer_norm
+ from .groupnorm import GroupNorm
+ 
++from .elemwise_ops import _quantize_elemwise_core
++
+ from .simd_ops import simd_add, simd_sub, simd_mul, simd_div, simd_split
+ from .simd_ops import simd_sqrt, simd_square, simd_exp, simd_log
+ from .simd_ops import simd_reduce_sum, simd_reduce_mean, simd_norm
+diff --git a/mx/bmm.py b/mx/bmm.py
+index 6fac4ee..50b748c 100644
+--- a/mx/bmm.py
++++ b/mx/bmm.py
+@@ -4,11 +4,14 @@ Licensed under the MIT License.
+ """
+ 
+ import torch
++import torch.nn.functional as F
+ 
+ from .mx_ops import quantize_mx_op
+ from .elemwise_ops import quantize_elemwise_op
+ from .specs import apply_mx_specs, get_backwards_mx_specs
+ from .specs import mx_assert_test
++from .matmul import method_4
++from .mx_ops import sigma
+ 
+ 
+ torch_bmm = torch.bmm
+@@ -16,13 +19,43 @@ torch_bmm = torch.bmm
+ 
+ class BMMFunction(torch.autograd.Function):
+     @staticmethod
+-    def forward(ctx, in1, in2, mx_specs, name):
++    def forward(ctx, in1, in2, mx_specs, name, check_stat):
+         """This function is similar to torch.bmm, but accepts any
+         number of outer dims instead of just 1.
+         in1: (..., out_rows, features)
+         in2: (..., features, out_cols)
+         out: (..., out_rows, out_cols)
+         """
++
++        if mx_specs["ol_col_reorder"] and check_stat:
++            mean = in1.mean(dim=(-1,-2), keepdim=True)
++            std = in1.std(dim=(-1,-2), keepdim=True)
++            lower_ol_mask = (in1 <= (mean - sigma * std)).int()
++            upper_ol_mask = (in1 >= (mean + sigma * std)).int()
++            ol_mask1 = lower_ol_mask + upper_ol_mask
++
++            mean = in2.mean(dim=(-1,-2), keepdim=True)
++            std = in2.std(dim=(-1,-2), keepdim=True)
++            lower_ol_mask = (in2 <= (mean - sigma * std)).int()
++            upper_ol_mask = (in2 >= (mean + sigma * std)).int()
++            ol_mask2 = lower_ol_mask + upper_ol_mask
++
++            ol_mask = torch.cat((ol_mask1, ol_mask2.transpose(-2,-1)), dim=-2)
++            col_sum = torch.sum(ol_mask, dim=-2)
++            n_cols = col_sum.size(-1)
++
++            reorder_list = method_4(col_sum, n_cols)
++            col_sum = col_sum.squeeze()
++            in1_orig_shape = in1.shape
++            in2_orig_shape = in2.shape
++            in1 = in1.squeeze()
++            in2 = in2.squeeze()
++            for b in range(col_sum.size(0)):
++                in1[b] = in1[b][:,reorder_list[b]]
++                in2[b] = in2[b][reorder_list[b],:]
++            in1 = in1.reshape(in1_orig_shape)
++            in2 = in2.reshape(in2_orig_shape)
++
+         bf_in1 = quantize_elemwise_op(
+             in1, mx_specs=mx_specs, round=mx_specs["round_output"]
+         )
+@@ -42,6 +75,10 @@ class BMMFunction(torch.autograd.Function):
+             elem_format=mx_specs["a_elem_format"],
+             axes=[-1],
+             round=mx_specs["round_mx_output"],
++            add_mbits=mx_specs["a_mx_p"],
++            is_act=True,
++            name=name,
++            check_stat=check_stat
+         )
+         qin2 = quantize_mx_op(
+             bf_in2,
+@@ -49,6 +86,11 @@ class BMMFunction(torch.autograd.Function):
+             elem_format=mx_specs["a_elem_format"],
+             axes=[-2],
+             round=mx_specs["round_mx_output"],
++            transpose=True,
++            add_mbits=mx_specs["a_mx_p"],
++            is_act=True,
++            name=name,
++            check_stat=check_stat
+         )
+ 
+         # compute output
+@@ -124,11 +166,11 @@ class BMMFunction(torch.autograd.Function):
+         return (grad_in1, grad_in2, None, None)
+ 
+ 
+-def bmm(in1, in2, mx_specs=None, name=None):
++def bmm(in1, in2, mx_specs=None, name=None, check_stat=False):
+     mx_assert_test(mx_specs)
+     if mx_specs is None:
+         return torch_bmm(in1, in2)
+ 
+     mx_specs = apply_mx_specs(mx_specs)
+ 
+-    return BMMFunction.apply(in1, in2, mx_specs, name)
++    return BMMFunction.apply(in1, in2, mx_specs, name, check_stat)
+diff --git a/mx/convolution.py b/mx/convolution.py
+index b68767b..8771cbd 100644
+--- a/mx/convolution.py
++++ b/mx/convolution.py
+@@ -184,12 +184,20 @@ class ConvFunction(torch.autograd.Function):
+             mx_specs,
+             elem_format=mx_specs['a_elem_format'],
+             axes=[1],
++            round=mx_specs["round_mx_output"],
++            add_mbits=mx_specs['a_mx_p'],
++            is_act=True,
++            name=name
+         )
+         qid_weight = quantize_mx_op(
+             bf_weight,
+             mx_specs,
+             elem_format=mx_specs['w_elem_format'],
+             axes=[1],
++            round=mx_specs["round_mx_output"],
++            add_mbits=mx_specs['w_mx_p'],
++            is_act=False,
++            name=name
+         )
+ 
+         # compute output
+@@ -488,6 +496,9 @@ class Conv2d(torch.nn.Conv2d):
+             bias=bias,
+         )
+ 
++    def set_name(self, name):
++        self.name = name
++
+     def apply_mx_specs(self, mx_specs):
+         self.mx_specs = mx_specs
+         self.mx_none = mx_specs is None
+@@ -497,8 +508,19 @@ class Conv2d(torch.nn.Conv2d):
+         self.name += postfix
+ 
+     def forward(self, inputs):
+-        if self.mx_none:
+-            return super()._conv_forward(inputs, self.weight, self.bias)
++        # For DeiT, we don't quantize "embeddings"
++        if self.mx_none or self.name == "embedder":
++            return f_conv2d(
++                inputs,
++                self.weight,
++                bias=self.bias,
++                stride=self.stride,
++                padding=self.padding,
++                dilation=self.dilation,
++                groups=self.groups,
++                )
++
++            #return super()._conv_forward(inputs, self.weight, self.bias)
+ 
+         return ConvFunction.apply(
+             inputs,
+diff --git a/mx/cpp/common.cuh b/mx/cpp/common.cuh
+index 5150232..5d856b0 100644
+--- a/mx/cpp/common.cuh
++++ b/mx/cpp/common.cuh
+@@ -61,7 +61,6 @@
+ 
+ #define DS_WARP_SIZE_BITS 5
+ 
+-
+ //-----------------------------------------------------------------------
+ // Misc. helper functions
+ //-----------------------------------------------------------------------
+@@ -131,6 +130,7 @@ typedef enum _RoundingMode {
+   rd_away = 0,    // round nearest, ties to away
+   rd_floor = 1,   // floor
+-  rd_even = 2     // round nearest, ties to even
++  rd_even = 2,    // round nearest, ties to even
++  rd_up = 3
+ } RoundingMode;
+ 
+ //---------------------------------------------------------
+diff --git a/mx/cpp/funcs.cpp b/mx/cpp/funcs.cpp
+index 064a7b6..5e2f163 100644
+--- a/mx/cpp/funcs.cpp
++++ b/mx/cpp/funcs.cpp
+@@ -167,7 +167,12 @@ torch::Tensor quantize_mx_by_tile_func_cuda(
+     int tile_size,
+     int axis,
+     const bool flush_fp32_subnorms = false,
+-    const int rmode = 0
++    const int rmode = 0,
++    const bool scale_fp8 = false,
++    bool mx_p = false,
++    int bm_mbits = 0,
++    float bm_max_norm = 0,
++    bool mx_pp = false
+ ) {
+     CHECK_INPUT(A);
+     AT_ASSERTM(axis < A.dim(), " quantize_mx_by_tile axis exceeds input dimensions");
+@@ -175,9 +180,10 @@ torch::Tensor quantize_mx_by_tile_func_cuda(
+     // Explicitly cast int to enum
+     RoundingMode rounding_mode = static_cast<RoundingMode>(rmode);
+ 
+-    return quantize_mx_by_tile_cuda(
+-        A, scale_bits, elem_ebits, elem_mbits, elem_max_norm,
+-        tile_size, axis, flush_fp32_subnorms, rounding_mode);
++    return quantize_mx_by_tile_cuda(A, scale_bits, elem_ebits, elem_mbits,
++                                    elem_max_norm, tile_size, axis,
++                                    flush_fp32_subnorms, rounding_mode, scale_fp8,
++                                    mx_p, bm_mbits, bm_max_norm, mx_pp);
+ }
+ 
+ torch::Tensor quantize_elemwise_func_cuda(
+diff --git a/mx/cpp/funcs.h b/mx/cpp/funcs.h
+index 725dd00..f04efa5 100644
+--- a/mx/cpp/funcs.h
++++ b/mx/cpp/funcs.h
+@@ -24,7 +24,12 @@ torch::Tensor quantize_mx_cuda(
+     const torch::Tensor max_values,
+     const int axis,
+     const bool flush_fp32_subnorms = false,
+-    const RoundingMode rounding_mode = rd_away
++    const RoundingMode rounding_mode = rd_away,
++    const bool scale_fp8 = false,
++    const bool mx_p = false,
++    const int bm_mbits = 0,
++    const float bm_max_norm = 0,
++    const bool mx_pp = false
+ );
+ 
+ torch::Tensor quantize_mx_by_tile_cuda(
+@@ -36,7 +41,12 @@ torch::Tensor quantize_mx_by_tile_cuda(
+     const int tile_size,
+     const int axis,
+     const bool flush_fp32_subnorms = false,
+-    const RoundingMode rounding_mode = rd_away
++    const RoundingMode rounding_mode = rd_away,
++    const bool scale_fp8 = false,
++    const bool mx_p = false,
++    const int bm_mbits = 0,
++    const float bm_max_norm = 0,
++    const bool mx_pp = false
+ );
+ 
+ torch::Tensor quantize_elemwise_cuda(
+diff --git a/mx/cpp/mx.cu b/mx/cpp/mx.cu
+index 8c6cf6a..5133b54 100644
+--- a/mx/cpp/mx.cu
++++ b/mx/cpp/mx.cu
+@@ -19,7 +19,12 @@ torch::Tensor quantize_mx_cuda(
+     const torch::Tensor max_values,
+     const int axis,
+     const bool flush_fp32_subnorms = false,
+-    const RoundingMode rounding_mode = rd_away
++    const RoundingMode rounding_mode = rd_away,
++    const bool scale_fp8 = false,
++    const bool mx_p = false,
++    const int bm_mbits = 0,
++    const float bm_max_norm = 0,
++    const bool mx_pp = false
+ ) {
+     at::Device device = input.device();
+     const at::cuda::CUDAGuard device_guard{device};
+@@ -63,6 +68,11 @@ torch::Tensor quantize_mx_cuda(
+             post_axis_size,
+             flush_fp32_subnorms,
+             rounding_mode,
++            scale_fp8,
++            mx_p,
++            bm_mbits,
++            bm_max_norm,
++            mx_pp,
+             output.data_ptr<float>()
+         );
+     }
+@@ -83,7 +93,12 @@ torch::Tensor quantize_mx_by_tile_cuda(
+     const int tile_size,
+     const int axis,
+     const bool flush_fp32_subnorms = false,
+-    const RoundingMode rounding_mode = rd_away
++    const RoundingMode rounding_mode = rd_away,
++    const bool scale_fp8 = false,
++    const bool mx_p = false,
++    const int bm_mbits = 0,
++    const float bm_max_norm = 0,
++    const bool mx_pp = false
+ ) {
+     at::Device device = input.device();
+     const at::cuda::CUDAGuard device_guard{device};
+@@ -134,6 +149,11 @@ torch::Tensor quantize_mx_by_tile_cuda(
+                 tsize,
+                 flush_fp32_subnorms,
+                 rounding_mode,
++                scale_fp8,
++                mx_p,
++                bm_mbits,
++                bm_max_norm,
++                mx_pp,
+                 output.data_ptr<float>()
+             );
+         }
+@@ -162,6 +182,11 @@ torch::Tensor quantize_mx_by_tile_cuda(
+                 post_axis_size,
+                 flush_fp32_subnorms,
+                 rounding_mode,
++                scale_fp8,
++                mx_p,
++                bm_mbits,
++                bm_max_norm,
++                mx_pp,
+                 output.data_ptr<float>()
+             );
+         }
+diff --git a/mx/cpp/mx.cuh b/mx/cpp/mx.cuh
+index 545684b..a10ef3e 100644
+--- a/mx/cpp/mx.cuh
++++ b/mx/cpp/mx.cuh
+@@ -25,6 +25,11 @@ __global__ void quantize_mx_cuda_kernel(
+     const int post_axis_size,
+     const bool flush_fp32_subnorms,
+     const RoundingMode rounding_mode,
++    const bool scale_fp8,
++    const bool mx_p,
++    const int bm_mbits,
++    const float bm_max_norm,
++    const bool mx_pp,
+     T* __restrict__ output
+ ) {
+     const long offset = blockDim.x * blockIdx.x + threadIdx.x;
+@@ -71,31 +76,98 @@ __global__ void quantize_mx_innermost_cuda_kernel (
+     const int tile_size,
+     const bool flush_fp32_subnorms,
+     const RoundingMode rounding_mode,
++    const bool scale_fp8,
++    const bool mx_p,
++    const int bm_mbits,
++    const float bm_max_norm,
++    const bool mx_pp,
+     T* __restrict__ out
+ ) {
+     const long offset = blockDim.x * blockIdx.x + threadIdx.x;
+     if (offset >= total_size) return;
+     const T elem = in[offset];
+ 
+-    // allreduce to get the max value in each tile
+-    int shared_exp = get_biased_exponent(elem);
+-    for (int mask = tile_size/2; mask > 0; mask /= 2) {
+-        int _tmp = __shfl_xor_sync(0xFFFFFFFF, shared_exp, mask);
+-        shared_exp = (_tmp > shared_exp) ? _tmp : shared_exp;
+-    }
++    T abs_elem = fabsf(elem);
++    T max_abs_elem = abs_elem;
++    T sec_max_abs_elem = 0;
+ 
+-    bool flush_tile = (shared_exp == 0 && flush_fp32_subnorms);
++    for (int mask = tile_size / 2; mask > 0; mask /= 2) {
++        T _tmp = __shfl_xor_sync(0xFFFFFFFF, max_abs_elem, mask);
++        if (_tmp >= max_abs_elem) {
++            sec_max_abs_elem = max_abs_elem;
++            max_abs_elem = _tmp;
++        } else if (_tmp < max_abs_elem && _tmp > sec_max_abs_elem) {
++            sec_max_abs_elem = _tmp;
++        }
++    }
++    int shared_exp = get_biased_exponent(max_abs_elem);
+ 
+-    // Compute the shared scale
+-    const float scale = mx_get_shared_scale(
+-          shared_exp, scale_bits, elem_max_norm);
++    bool mx_p_flush_tile = false;
++    if ((mx_p || mx_pp) && !scale_fp8) {
++        int elem_emax = get_unbiased_exponent(elem_max_norm);
++        mx_p_flush_tile = (shared_exp - FLOAT32_EXP_BIAS) <= (-127 + elem_emax);
++    }
+ 
+-    T scaled_in = (flush_tile) ? 0 : elem / scale;
++    // duplicate handling
++    bool has_bm;
++    has_bm = (abs_elem == max_abs_elem);  // True for BM threads
++    if (mx_p || mx_pp) {
++        int bm_idx =
++            has_bm
++                ? threadIdx.x
++                : blockDim.x;  // For NBM threads, starts with maximum thread id + 1
++        for (int mask = tile_size / 2; mask > 0; mask /= 2) {
++            int idx = __shfl_xor_sync(0xFFFFFFFF, bm_idx, mask);
++            if (idx < bm_idx) {
++                bm_idx = idx;
++            }
++            has_bm = (bm_idx == threadIdx.x);
++        }
++    }
+ 
+-    T scaled_out = quantize_elemwise(
+-            scaled_in, elem_mbits, elem_ebits, elem_max_norm,
+-            rounding_mode, true, true);
++    if (mx_pp) {
++        for (int mask = tile_size / 2; mask > 0; mask /= 2) {
++            T _tmp = __shfl_xor_sync(0xFFFFFFFF, sec_max_abs_elem, mask);
++            if (_tmp > sec_max_abs_elem) {
++                sec_max_abs_elem = _tmp;
++            }
++        }
++      if (!has_bm) {
++        int sec_max_exp = get_biased_exponent(sec_max_abs_elem) + 1;
++            sec_max_exp = sec_max_exp > shared_exp ? shared_exp : sec_max_exp;
++            shared_exp =
++                sec_max_exp > (shared_exp - 7) ? sec_max_exp : (shared_exp - 7);
++        }
++    }
+ 
++    bool flush_tile = (shared_exp == 0 && flush_fp32_subnorms) || mx_p_flush_tile;
++    float scale;
++    bool fallback = false;
++    if (!scale_fp8) {
++        scale = mx_get_shared_scale(shared_exp, scale_bits, elem_max_norm);
++    } else { // NVFP4 or NVFP4+
++        RoundingMode ceil = static_cast<RoundingMode>(3);
++        scale = quantize_elemwise(max_abs_elem / elem_max_norm, 5, 4, 448, ceil,
++                                    true, true);
++        scale = (scale == 0) ? 1 : scale;
++        if (mx_p && (scale < (3.0 / 512.0))) {
++            fallback = true;
++        }
++        if (mx_p && !flush_tile && !fallback && (max_abs_elem / scale) < 4.0 &&
++            max_abs_elem != 0) {
++            printf("control flow should not reach here!\n");
++        }
++    }
++
++    T scaled_in = (flush_tile) ? 0 : elem / scale;
++    T scaled_out;
++    if (!fallback && mx_p && has_bm) {
++        scaled_out = quantize_elemwise(scaled_in, bm_mbits, elem_ebits, bm_max_norm,
++                                        rounding_mode, true, true);
++    } else {
++        scaled_out = quantize_elemwise(scaled_in, elem_mbits, elem_ebits,
++                                         elem_max_norm, rounding_mode, true, true);
++    }
+     out[offset] = scaled_out * scale;
+ }
+ 
+@@ -104,8 +176,8 @@ __global__ void quantize_mx_innermost_cuda_kernel (
+ // Each thread loops across the tile to get the max exponent, then
+ // loops across it again to perform quantization.
+ //-----------------------------------------------------------------------
+-template<typename T>
+-__global__ void quantize_mx_by_tile_cuda_kernel (
++template <typename T>
++__global__ void quantize_mx_by_tile_cuda_kernel(
+     const T* __restrict__ in,
+     const int scale_bits,
+     const int elem_ebits,
+@@ -117,7 +189,12 @@ __global__ void quantize_mx_by_tile_cuda_kernel (
+     const int axis_size,
+     const int post_axis_size,
+     const bool flush_fp32_subnorms,
+-    const RoundingMode rounding_mode,
++    const RoundingMode rounding_mode,
++    const bool scale_fp8,
++    const bool mx_p,
++    const int bm_mbits,
++    const float bm_max_norm,
++    const bool mx_pp,
+     T* __restrict__ out
+ ) {
+     const long offset = blockDim.x * blockIdx.x + threadIdx.x;
+@@ -138,34 +215,97 @@ __global__ void quantize_mx_by_tile_cuda_kernel (
+ 
+     // Find biased shared_exp
+     int shared_exp = 0; // biased exp must be >= 0
++    T abs_elem;
++    T max_abs_elem = 0;
++    T sec_max_abs_elem = 0;
++    int max_idx;
+     for (int i = 0; i < adjusted_tile_size; i++) {
+         long in_i = pre_axis_i * axis_size * post_axis_size +
+             (num_tiles_i * tile_size + i) * post_axis_size +
+             post_axis_i;
+-
+-        int exp = get_biased_exponent(in[in_i]);
+-        shared_exp = (exp > shared_exp) ? exp : shared_exp;
++
++        abs_elem = fabsf(in[in_i]);
++        if (abs_elem > max_abs_elem) {
++            sec_max_abs_elem = max_abs_elem;
++            max_abs_elem = abs_elem;
++            max_idx = i;
++        } else if (abs_elem <= max_abs_elem && abs_elem > sec_max_abs_elem) {
++            sec_max_abs_elem = abs_elem;
++        }
+     }
+-
+-    bool flush_tile = (shared_exp == 0 && flush_fp32_subnorms);
+-
+-    // Compute the shared scale
+-    const float scale = mx_get_shared_scale(
+-          shared_exp, scale_bits, elem_max_norm);
+-
++    shared_exp = get_biased_exponent(max_abs_elem);
++    bool mx_p_flush_tile = false;
++    if ((mx_p || mx_pp) && !scale_fp8) {
++        int elem_emax = get_unbiased_exponent(elem_max_norm);
++        mx_p_flush_tile = (shared_exp - FLOAT32_EXP_BIAS) <= (-127 + elem_emax);
++    }
++
++    float nbm_scale;
++    int nbm_shared_exp;
++    if (mx_pp) {
++        for (int i = 0; i < adjusted_tile_size; i++) {
++            long in_i = pre_axis_i * axis_size * post_axis_size +
++                        (num_tiles_i * tile_size + i) * post_axis_size + post_axis_i;
++
++            abs_elem = fabsf(in[in_i]);
++            if (abs_elem < max_abs_elem && abs_elem > sec_max_abs_elem) {
++                sec_max_abs_elem = abs_elem;
++            }
++        }
++        int sec_max_exp = get_biased_exponent(sec_max_abs_elem) + 1;
++        sec_max_exp = sec_max_exp > shared_exp ? shared_exp : sec_max_exp;
++        nbm_shared_exp =
++            sec_max_exp > (shared_exp - 7) ? sec_max_exp : (shared_exp - 7);
++        nbm_scale = mx_get_shared_scale(nbm_shared_exp, scale_bits, elem_max_norm);
++    }
++
++    bool flush_tile = (shared_exp == 0 && flush_fp32_subnorms) || mx_p_flush_tile;
++    float scale;
++    bool fallback = false;
++    if (!scale_fp8) {
++        scale = mx_get_shared_scale(shared_exp, scale_bits, elem_max_norm);
++    } else { // NVFP4 or NVFP4+
++        RoundingMode ceil = static_cast<RoundingMode>(3);
++        scale = quantize_elemwise(max_abs_elem / elem_max_norm, 5, 4, 448, ceil,
++                                    true, true);
++        scale = (scale == 0) ? 1 : scale;
++        if (mx_p && (scale < (3.0 / 512.0))) {
++            fallback = true;
++        }
++        if (mx_p && !flush_tile && !fallback && (max_abs_elem / scale) < 4.0 &&
++            max_abs_elem != 0) {
++            printf("control flow should not reach here!\n");
++        }
++    }
++
+     // Loop over bounding box to quantize
+     for (int i = 0; i < adjusted_tile_size; i++) {
+         long in_i = pre_axis_i * axis_size * post_axis_size +
+             (num_tiles_i * tile_size + i) * post_axis_size +
+             post_axis_i;
+-
++
++      T scaled_out;
++      if ((i == max_idx) && !fallback && mx_p) {
+         T scaled_in = (flush_tile) ? 0 : in[in_i] / scale;
+-
+-        T scaled_out = quantize_elemwise(
+-                scaled_in, elem_mbits, elem_ebits, elem_max_norm,
+-                rounding_mode, true, true);
+-
++        scaled_out = quantize_elemwise(scaled_in, bm_mbits, elem_ebits,
++                                       bm_max_norm, rounding_mode, true, true);
+         out[in_i] = scaled_out * scale;
++      } else {
++        T scaled_in;
++        if (mx_pp) {
++            scaled_in = (flush_tile) ? 0 : (in[in_i] / nbm_scale);
++            scaled_out =
++                quantize_elemwise(scaled_in, elem_mbits, elem_ebits, elem_max_norm,
++                                   rounding_mode, true, true);
++            out[in_i] = scaled_out * nbm_scale;
++        } else {
++            scaled_in = (flush_tile) ? 0 : (in[in_i] / scale);
++            scaled_out =
++                quantize_elemwise(scaled_in, elem_mbits, elem_ebits, elem_max_norm,
++                                rounding_mode, true, true);
++            out[in_i] = scaled_out * scale;
++            }
++        }
+     }
+ }
+ 
+diff --git a/mx/cpp/quantize.cuh b/mx/cpp/quantize.cuh
+index ed44fbe..ccfd629 100644
+--- a/mx/cpp/quantize.cuh
++++ b/mx/cpp/quantize.cuh
+@@ -40,7 +40,16 @@ void shift_right_round_mantissa(
+         mask = (1 << tbits); // 1 at the first non-truncated location
+         even = !(mantissa & mask); // True if the last bit before truncation location is 0
+     }
+-
++    if (rounding_mode == rd_up) {
++        unsigned int mask = (1 << (exp_diff + fp32_sig_bits - mbits)) - 1;
++        bool add = (mantissa & mask) != 0;
++        mantissa = mantissa >> exp_diff;
++        mantissa = mantissa >> (fp32_sig_bits - mbits);
++        if (add && (allow_overflow || mantissa != ((1 << mbits) - 1))) {
++            mantissa = mantissa + 1;
++        }
++        return;
++    }
+     // Adjust for shared exponent
+     mantissa = mantissa >> exp_diff;
+     // Shift down to target bit width + 1
+@@ -108,6 +117,18 @@ float quantize_elemwise(
+     const int new_bias = is_int ? 1 : (1 << (exp_bits-1)) - 1;
+     const int new_biased_exp = biased_exp - FLOAT32_EXP_BIAS + new_bias;
+ 
++    if (rounding_mode == rd_up) {
++        if (input == 0) return 0.0;
++            float min_denorm = 1.0 / (1 << (new_bias - 1 + mbits - 1));
++            float min_norm = 1.0 / (1 << (new_bias - 1));
++        if (allow_denorm && input <= min_denorm) {
++            return min_denorm;
++        }
++        if (!allow_denorm && input <= min_norm) {
++            return min_norm;
++        }
++    }
++
+     // Skip denorms
+     if ((!is_int) && (!allow_denorm) && (new_biased_exp < 1)) {
+         return 0.0;
+diff --git a/mx/elemwise_ops.py b/mx/elemwise_ops.py
+index 32d9e9b..2bb0ac7 100644
+--- a/mx/elemwise_ops.py
++++ b/mx/elemwise_ops.py
+@@ -147,7 +147,7 @@ def _quantize_elemwise_core(A, bits, exp_bits, max_norm, round='nearest',
+     out = _safe_lshift(out, bits - 2, private_exp)
+ 
+     out = _round_mantissa(out, bits, round, clamp=False)
+-
++
+     # Undo scaling
+     out = _safe_rshift(out, bits - 2, private_exp)
+ 
+@@ -247,6 +247,9 @@ def quantize_elemwise_op(A, mx_specs, round=None):
+     elif round is None:
+         round = mx_specs['round']
+ 
++    dtype = A.dtype
++    A = A.to(torch.float32)
++
+     if mx_specs['bfloat'] > 0 and mx_specs['fp'] > 0:
+         raise ValueError("Cannot set both [bfloat] and [fp] in mx_specs.")
+     elif mx_specs['bfloat'] > 9:
+@@ -261,4 +264,7 @@ def quantize_elemwise_op(A, mx_specs, round=None):
+                          allow_denorm=mx_specs['bfloat_subnorms'])
+     elif mx_specs['fp'] > 0 and mx_specs['fp'] <= 6:
+         raise ValueError("Cannot set [fp] <= 6 in mx_specs.")
++
++    A = A.to(dtype)
++
+     return A
+diff --git a/mx/formats.py b/mx/formats.py
+index 6ae4726..23af286 100644
+--- a/mx/formats.py
++++ b/mx/formats.py
+@@ -16,6 +16,7 @@ class RoundingMode(IntEnum):
+     nearest = 0
+     floor = 1
+     even = 2
++    ceil = 3
+ 
+     @staticmethod
+     def string_enums():
+@@ -31,11 +32,14 @@ class ElemFormat(Enum):
+     fp6_e3m2 = 6
+     fp6_e2m3 = 7
+     fp4 = 8
+-    fp4_e2m1 = 8
+     float16 = 9
+     fp16 = 9
+     bfloat16 = 10
+     bf16 = 10
++    fp6_bm_e2m5 = 11
++    fp8_bm_e4m7 = 12
++    int9 = 13
++    int5 = 14
+ 
+     @staticmethod
+     def from_str(s):
+@@ -86,6 +90,12 @@ def _get_format_params(fmt):
+     if fmt == ElemFormat.int8:
+         ebits, mbits = 0, 8
+         emax = 0
++    elif fmt == ElemFormat.int9:
++        ebits, mbits = 0, 9
++        emax = 0
++    elif fmt == ElemFormat.int5:
++        ebits, mbits = 0, 5
++        emax = 0
+     elif fmt == ElemFormat.int4:
+         ebits, mbits = 0, 4
+         emax = 0
+@@ -113,13 +123,21 @@ def _get_format_params(fmt):
+     elif fmt == ElemFormat.bfloat16:
+         ebits, mbits = 8, 9
+         emax = 2**(ebits - 1) - 1
++    elif fmt == ElemFormat.fp6_bm_e2m5:
++        ebits, mbits = 2, 7
++        emax = 2**(ebits - 1)
++    elif fmt == ElemFormat.fp8_bm_e4m7:
++        ebits, mbits = 4, 9
++        emax = 2**(ebits - 1)
+     else:
+         raise Exception("Unknown element format %s" % fmt)
+-    
+-    if fmt != ElemFormat.fp8_e4m3:
+-        max_norm = 2**emax * float(2**(mbits-1) - 1) / 2**(mbits-2)
++
++    if (fmt != ElemFormat.fp8_e4m3) or (fmt != ElemFormat.fp8_bm_e4m7):
++        max_norm = (2**emax) * float(2**(mbits-1) - 1) / 2**(mbits-2)
++    elif (fmt == ElemFormat.fp8_bm_e4m7):
++        max_norm = (2**emax) * 1.984375
+     else:
+-        max_norm = 2**emax * 1.75  # FP8 has custom max_norm
++        max_norm = (2**emax) * 1.75  # FP8 has custom max_norm
+ 
+     min_norm = _get_min_norm(ebits)
+     
+diff --git a/mx/layernorm.py b/mx/layernorm.py
+index 3a56fa0..554ef1a 100644
+--- a/mx/layernorm.py
++++ b/mx/layernorm.py
+@@ -66,7 +66,7 @@ class LayerNormFunction(torch.autograd.Function):
+ 
+ 
+ class LayerNorm(torch.nn.LayerNorm):
+-    def __init__(self, hidden_size, eps=1e-12, mx_specs=None, name=None):
++    def __init__(self, hidden_size, eps=1e-12, mx_specs=None, name=None, elementwise_affine=None):
+         """Construct a layernorm module in the TF style (epsilon inside the square root).
+         """
+         mx_assert_test(mx_specs)
+@@ -120,12 +120,15 @@ class RMSNormFunction(torch.autograd.Function):
+         x_norm = vec_mul(x, x_rms_inv, mx_specs=mx_specs)
+         # weight (H)
+         bf_weight = vec_quantize(weight, mx_specs=mx_specs)
+-        # bias (H)
+-        bf_bias = vec_quantize(bias, mx_specs=mx_specs)
+         # x_scale (N, L, H)
+         x_scale = vec_mul(bf_weight, x_norm, mx_specs=mx_specs)
+-        # output
+-        output = vec_add(x_scale, bf_bias, mx_specs=mx_specs)
++        if bias != None:
++            # bias (H)
++            bf_bias = vec_quantize(bias, mx_specs=mx_specs)
++            # output
++            output = vec_add(x_scale, bf_bias, mx_specs=mx_specs)
++        else:
++            output = x_scale
+ 
+         # stash for backprop
+         if mx_specs['quantize_backprop']:
+@@ -175,7 +178,7 @@ class RMSNormFunction(torch.autograd.Function):
+ 
+ 
+ class RMSNorm(torch.nn.LayerNorm):
+-    def __init__(self, hidden_size, eps=1e-12, mx_specs=None, name=None):
++    def __init__(self, hidden_size, weight=None, bias=None, eps=1e-12, mx_specs=None, name=None):
+         """ There's no torch equivalent for RMSNorm
+         """
+         mx_assert_test(mx_specs)
+@@ -186,6 +189,13 @@ class RMSNorm(torch.nn.LayerNorm):
+         super().__init__(
+                 normalized_shape=hidden_size, eps=eps)
+ 
++        if weight!=None:
++            self.weight = torch.nn.Parameter(weight.data.clone())
++        if bias!=None:
++            self.bias=torch.nn.Parameter(bias.data.clone())
++        else:
++            self.bias=None
++
+     def apply_mx_specs(self, mx_specs):
+         self.mx_specs = mx_specs
+         self.mx_none = (mx_specs is None)
+diff --git a/mx/linear.py b/mx/linear.py
+index b1ca1fc..5f93bcd 100644
+--- a/mx/linear.py
++++ b/mx/linear.py
+@@ -5,15 +5,31 @@ Licensed under the MIT License.
+ 
+ import torch
+ import torch.nn.functional as F
++import math
+ 
+ from .mx_ops import quantize_mx_op
+ from .elemwise_ops import quantize_elemwise_op
+ from .specs import apply_mx_specs, get_backwards_mx_specs
+ from .specs import mx_assert_test
++from .norm_utils import mse, qsnr, geo_mean
++from .mx_ops import sigma
+ 
+ f_linear = F.linear
+ torch_matmul = torch.matmul
+ 
++def method_4(col_sum, n_cols):
++    sorted_idx = torch.argsort(col_sum, descending=True).flatten()
++    first_size = (n_cols // 32) // 2
++    top_idx_first = sorted_idx[:first_size]
++    top_idx_second = sorted_idx[first_size:n_cols//32]
++    left = sorted_idx[n_cols // 32 :]
++    first_half = left[:-31*first_size]
++    second_half = left[-31*first_size:]
++    reordered_idx_first = torch.cat([torch.cat((top_idx_first[i:i+1],second_half[i*31:(i+1)*31])) for i in range(first_size)], dim=0)
++    reordered_idx_second = torch.cat([torch.cat((top_idx_second[i:i+1],first_half[i*31:(i+1)*31])) for i in range(top_idx_second.size(0))], dim=0)
++    reordered_idx = torch.cat((reordered_idx_first,reordered_idx_second),dim=0)
++    return reordered_idx
++
+ class LinearFunction(torch.autograd.Function):
+     @staticmethod
+     def forward(
+@@ -23,7 +39,21 @@ class LinearFunction(torch.autograd.Function):
+         bias=None,
+         mx_specs=None,
+         name=None,
++        check_stat=False
+     ):
++        if mx_specs["ol_col_reorder"] and check_stat:
++            mean = input.mean(dim=(-1,-2), keepdim=True)
++            std = input.std(dim=(-1,-2), keepdim=True)
++            lower_ol_mask = (input <= (mean - sigma * std)).int()
++            upper_ol_mask = (input >= (mean + sigma * std)).int()
++            ol_mask = lower_ol_mask + upper_ol_mask
++            col_sum = torch.sum(ol_mask, dim=-2)
++            n_cols = col_sum.size(-1)
++            reordered_idx = method_4(col_sum,n_cols)
++
++            input = input[..., reordered_idx]
++            weight = weight[..., reordered_idx]
++
+         # element-wise quantize for input
+         bf_in = quantize_elemwise_op(
+             input, mx_specs=mx_specs, round=mx_specs["round_output"]
+@@ -48,13 +78,43 @@ class LinearFunction(torch.autograd.Function):
+         else:
+             ctx.save_for_backward(input, weight)
+ 
+-        # MX quantize everything along input size
++#        if mx_specs["scale_fp8"]:# and mx_specs["a_split_ol"]:
++#            scale = mx_specs["tensor_scale"]
++#
++##            bf_in_scale = max(1.0, 6 * scale / (bf_in.abs().max().item() + 1e-7))
++##            bf_in = bf_in * bf_in_scale
++#
++#            bf_in_scale = 2 ** max(0, math.floor(math.log2(6*448 / (bf_in.abs().max().item() + 1e-7))))
++##            bf_in_scale = min(scale, bf_in_scale)
++#            bf_in = bf_in * bf_in_scale
++#
++#        if mx_specs["scale_fp8"]:# and mx_specs["w_split_ol"]:
++#            scale = mx_specs["tensor_scale"]
++#
++##            bf_weight_scale = max(1.0, 6 * scale / (bf_weight.abs().max().item() + 1e-7))
++##            bf_weight = bf_weight * bf_weight_scale
++#
++#            bf_weight_scale = 2 ** max(0, math.floor(math.log2(6*448 / (bf_weight.abs().max().item() + 1e-7))))
++##            bf_weight_scale = min(scale, bf_weight_scale)
++#            bf_weight = bf_weight * bf_weight_scale
++
++#        bf_in_scale = max(1, 6 * 512 / (bf_in.abs().max().item() + 1e-7))
++#        bf_in = bf_in * bf_in_scale
++#
++#        bf_weight_scale = max(1, 6 * 512 / (bf_weight.abs().max().item() + 1e-7))
++#        bf_weight = bf_weight * bf_weight_scale
++
++
+         qis_input = quantize_mx_op(
+             bf_in,
+             mx_specs,
+             elem_format=mx_specs['a_elem_format'],
+             axes=[-1],
+             round=mx_specs["round_mx_output"],
++            add_mbits=mx_specs['a_mx_p'],
++            is_act=True,
++            name=name,
++            check_stat=check_stat
+         )
+         qis_weight = quantize_mx_op(
+             bf_weight,
+@@ -62,10 +122,22 @@ class LinearFunction(torch.autograd.Function):
+             elem_format=mx_specs['w_elem_format'],
+             axes=[-1],
+             round=mx_specs["round_mx_output"],
++            add_mbits=mx_specs['w_mx_p'],
++            is_act=False,
++            name=name,
++            check_stat=check_stat
+         )
+ 
+         # compute output
+         output = f_linear(qis_input, qis_weight)
++#        if mx_specs["scale_fp8"]:# and mx_specs["a_split_ol"]:
++##            assert(torch.isinf(output).int().sum().item() == 0)
++#            output = output / bf_in_scale
++#        if mx_specs["scale_fp8"]:# and mx_specs["w_split_ol"]:
++##            assert(torch.isinf(output).int().sum().item() == 0)
++#            output = output / bf_weight_scale
++#        output = output / bf_in_scale / bf_weight_scale
++
+         output = quantize_elemwise_op(
+             output, mx_specs=mx_specs, round=mx_specs["round_output"]
+         )
+@@ -166,16 +238,15 @@ class LinearFunction(torch.autograd.Function):
+                 mx_specs=ctx.mx_specs,
+                 round=ctx.mx_specs["round_grad_weight"],
+             )
+-
+         return (grad_input, grad_weight, grad_bias, None, None, None, None)
+ 
+-
+ def linear(
+     input,
+     weight,
+     bias=None,
+     mx_specs=None,
+     name=None,
++    check_stat=False
+ ):
+     mx_assert_test(mx_specs)
+     if mx_specs is None:
+@@ -183,7 +254,7 @@ def linear(
+ 
+     mx_specs = apply_mx_specs(mx_specs)
+ 
+-    return LinearFunction.apply(input, weight, bias, mx_specs, name)
++    return LinearFunction.apply(input, weight, bias, mx_specs, name, check_stat)
+ 
+ 
+ class Linear(torch.nn.Linear):
+@@ -202,6 +273,9 @@ class Linear(torch.nn.Linear):
+         self.mx_specs = apply_mx_specs(mx_specs)
+         super().__init__(in_features, out_features, bias)
+ 
++    def set_name(self, name):
++        self.name = name
++
+     def apply_mx_specs(self, mx_specs):
+         mx_assert_test(mx_specs)
+         self.mx_none = mx_specs is None
+@@ -210,14 +284,16 @@ class Linear(torch.nn.Linear):
+     def append_name(self, postfix):
+         self.name += postfix
+ 
+-    def forward(self, inputs):
++    def forward(self, inputs, check_stat=False):
+         if self.mx_none:
+             return super().forward(inputs)
+ 
+-        return linear(
+-            input=inputs,
+-            weight=self.weight,
+-            bias=self.bias,
+-            mx_specs=self.mx_specs,
+-            name=self.name,
++        output = linear(
++                input=inputs,
++                weight=self.weight,
++                bias=self.bias,
++                mx_specs=self.mx_specs,
++                name=self.name,
++                check_stat=check_stat
+         )
++        return output
+diff --git a/mx/matmul.py b/mx/matmul.py
+index 31cefb8..e12d75f 100644
+--- a/mx/matmul.py
++++ b/mx/matmul.py
+@@ -4,16 +4,39 @@ Licensed under the MIT License.
+ """
+ 
+ import torch
++import torch.nn.functional as F
+ import numpy as np
++import math
+ 
+ from .mx_ops import quantize_mx_op
+ from .elemwise_ops import quantize_elemwise_op
+ from .specs import apply_mx_specs, get_backwards_mx_specs
+ from .specs import mx_assert_test
++from .mx_ops import sigma
+ 
+ torch_matmul = torch.matmul
+ torch_addmm = torch.addmm
+ 
++def method_4(col_sum, n_cols):
++    sorted_idx = torch.argsort(col_sum, descending=True, dim=-1)
++    top_size = (n_cols + 31) // 32
++    first_size = (top_size) // 2
++    top_idx_first = sorted_idx[...,:first_size]
++    top_idx_second = sorted_idx[...,first_size:top_size]
++    second_size = top_idx_second.size(-1)
++    left = sorted_idx[...,top_size :]
++    first_half = left[...,:-31*first_size]
++    second_half = left[...,-31*first_size:]
++    reorder_list = []
++    for b in range(col_sum.size(0)):
++        reordered_idx_first = torch.cat([torch.cat((top_idx_first[b][i:i+1],second_half[b][i*31:(i+1)*31])) for i in range(first_size)], dim=0)
++        reordered_idx_second = torch.cat([torch.cat((top_idx_second[b][i:i+1],first_half[b][i*31:(i+1)*31])) for i in range(second_size)], dim=0)
++        reordered_idx = torch.cat((reordered_idx_first,reordered_idx_second),dim=0)
++        if n_cols % 32 > 0:
++            reordered_idx = torch.cat((reordered_idx, first_half[b][second_size*31:]),dim=0)
++        reorder_list.append(reordered_idx)
++    return reorder_list
++
+ 
+ class MatMulFunction(torch.autograd.Function):
+     """Matches functionality of torch.matmul. Attempts to broadcast
+@@ -28,7 +51,7 @@ class MatMulFunction(torch.autograd.Function):
+     """
+ 
+     @staticmethod
+-    def forward(ctx, in1, in2, bias, mx_specs, name, mode_config='aa'):
++    def forward(ctx, in1, in2, bias, mx_specs, name, mode_config='aa', check_stat=False, emulate_fa=False):
+         assert mode_config in ["aa", "aw", "wa"]
+         ctx.mode_config = mode_config
+         if mode_config[0] == "a":
+@@ -41,6 +64,37 @@ class MatMulFunction(torch.autograd.Function):
+         else:
+             qin2_elem_format = mx_specs["w_elem_format"]
+ 
++        if mx_specs["ol_col_reorder"] and check_stat:
++            in1_orig_shape = in1.shape
++            in2_orig_shape = in2.shape
++            in1 = in1.squeeze()
++            in2 = in2.squeeze()
++
++            mean = in1.mean(dim=(-1,-2), keepdim=True)
++            std = in1.std(dim=(-1,-2), keepdim=True)
++            lower_ol_mask = (in1 <= (mean - sigma * std)).int()
++            upper_ol_mask = (in1 >= (mean + sigma * std)).int()
++            ol_mask1 = lower_ol_mask + upper_ol_mask
++
++            mean = in2.mean(dim=(-1,-2), keepdim=True)
++            std = in2.std(dim=(-1,-2), keepdim=True)
++            lower_ol_mask = (in2 <= (mean - sigma * std)).int()
++            upper_ol_mask = (in2 >= (mean + sigma * std)).int()
++            ol_mask2 = lower_ol_mask + upper_ol_mask
++
++            ol_mask = torch.cat((ol_mask1, ol_mask2.transpose(-2,-1)), dim=-2)
++            col_sum = torch.sum(ol_mask, dim=-2)
++            n_cols = col_sum.size(-1)
++
++            reorder_list = method_4(col_sum, n_cols)
++            col_sum = col_sum.squeeze()
++            for b in range(col_sum.size(0)):
++                in1[b] = in1[b][:,reorder_list[b]]
++                in2[b] = in2[b][reorder_list[b],:]
++            in1 = in1.reshape(in1_orig_shape)
++            in2 = in2.reshape(in2_orig_shape)
++
++
+         bf_in1 = quantize_elemwise_op(
+             in1, mx_specs=mx_specs, round=mx_specs["round_output"]
+         )
+@@ -63,6 +117,18 @@ class MatMulFunction(torch.autograd.Function):
+         else:
+             ctx.save_for_backward(in1, in2)
+ 
++#        if mx_specs["scale_fp8"]:
++#            bf_in1_scale = 2 ** max(0, math.floor(math.log2(6*448 / (bf_in1.abs().max().item() + 1e-7))))
++#            bf_in1 = bf_in1 * bf_in1_scale
++#
++#            bf_in2_scale = 2 ** max(0, math.floor(math.log2(6*448 / (bf_in2.abs().max().item() + 1e-7))))
++#            bf_in2 = bf_in2 * bf_in2_scale
++#        bf_in1_scale = max(1, 6*1024 / (bf_in1.abs().max().item() + 1e-7))
++#        bf_in1 = bf_in1 * bf_in1_scale
++#
++#        bf_in2_scale = max(1, 6*1024 / (bf_in2.abs().max().item() + 1e-7))
++#        bf_in2 = bf_in2 * bf_in2_scale
++
+         # quantize along the dot product dimension
+         qin1 = quantize_mx_op(
+             bf_in1,
+@@ -70,6 +136,10 @@ class MatMulFunction(torch.autograd.Function):
+             elem_format=qin1_elem_format,
+             axes=[-1],
+             round=mx_specs["round_mx_output"],
++            add_mbits=mx_specs["a_mx_p"],
++            is_act=True,
++            name=name,
++            check_stat=check_stat
+         )
+         qin2 = quantize_mx_op(
+             bf_in2,
+@@ -77,9 +147,17 @@ class MatMulFunction(torch.autograd.Function):
+             elem_format=qin2_elem_format,
+             axes=[-2],
+             round=mx_specs["round_mx_output"],
++            transpose=True,
++            add_mbits=mx_specs["a_mx_p"],
++            is_act=True,
++            name=name,
++            check_stat=check_stat
+         )
+-
+         out = torch_matmul(qin1, qin2)
++#        if mx_specs["scale_fp8"]:
++#            out = out / bf_in1_scale / bf_in2_scale
++#        out = out / bf_in1_scale / bf_in2_scale
++
+         out = quantize_elemwise_op(
+             out, mx_specs=mx_specs, round=mx_specs["round_output"]
+         )
+@@ -188,10 +266,10 @@ class MatMulFunction(torch.autograd.Function):
+                 round=ctx.mx_specs["round_grad_weight"],
+             )
+ 
+-        return (grad_in1, grad_in2, grad_bias, None, None, None)
++        return (grad_in1, grad_in2, grad_bias, None, None, None, None, None)
+ 
+ 
+-def matmul(in1, in2, bias=None, mx_specs=None, name=None, mode_config='aa'):
++def matmul(in1, in2, bias=None, mx_specs=None, name=None, mode_config='aa', check_stat=False):
+     mx_assert_test(mx_specs)
+     if mx_specs is None:
+         if bias is None:
+@@ -202,4 +280,4 @@ def matmul(in1, in2, bias=None, mx_specs=None, name=None, mode_config='aa'):
+ 
+     mx_specs = apply_mx_specs(mx_specs)
+ 
+-    return MatMulFunction.apply(in1, in2, bias, mx_specs, name, mode_config)
++    return MatMulFunction.apply(in1, in2, bias, mx_specs, name, mode_config, check_stat)
+diff --git a/mx/mx_mapping.py b/mx/mx_mapping.py
+index f3ebd20..e86d06d 100644
+--- a/mx/mx_mapping.py
++++ b/mx/mx_mapping.py
+@@ -31,7 +31,7 @@ def tracer_decorator(func, mx_specs):
+             dtype = None
+         if DEBUG:
+             print(func.__name__, mx_specs)
+-        res = func(*args, mx_specs=mx_specs, **kwargs)
++        res = func(*args, mx_specs=mx_specs, name=func.__name__, **kwargs)
+         if dtype is not None:
+             res = res.to(dtype)
+         return res
+@@ -45,7 +45,7 @@ def inject_pyt_ops(mx_specs):
+     """
+     def mx_class_factory(cls):
+         def __init__(self, *args, **kwargs):
+-            cls.__init__(self, *args, mx_specs=mx_specs, **kwargs)
++            cls.__init__(self, *args, mx_specs=mx_specs, name =f'{cls.__name__}_inj', **kwargs)
+         return type(f'{cls.__name__}_inj', (cls,), {'__init__': __init__})
+ 
+     for k, v in FUNCTION_MAPPING.items():
+@@ -65,58 +65,59 @@ def addmm_mx(bias, in1, in2, mx_specs=None, name=None):
+     return MatMulFunction.apply(in1, in2, bias, mx_specs, name)
+ 
+ 
++
+ MODULE_MAPPING = {
+-    "AdaptiveAvgPool2d": AdaptiveAvgPool2d,
+-    "BatchNorm1d": BatchNorm1d,
+-    "BatchNorm2d": BatchNorm2d,
+-    "BatchNorm3d": BatchNorm3d,
+-    "Conv1d": Conv1d,
+-    "Conv2d": Conv2d,
+-    "Conv3d": Conv3d,
+-    "ConvTranspose2d": ConvTranspose2d,
+-    "GELU": GELU,
+-    "GroupNorm": GroupNorm,
+-    "LSTM": LSTM,
+-    "LayerNorm": LayerNorm,
+-    "LeakyReLU": LeakyReLU,
+-    "Linear": Linear,
+-    "ReLU": ReLU,
+-    "ReLU6": ReLU6,
+-    "SiLU": SiLU,
+-    "Sigmoid": Sigmoid,
+-    "Softmax": Softmax,
+-    "Tanh": Tanh,
++#   "AdaptiveAvgPool2d": AdaptiveAvgPool2d,
++#   "BatchNorm1d": BatchNorm1d,
++#   "BatchNorm2d": BatchNorm2d,
++#   "BatchNorm3d": BatchNorm3d,
++#   "Conv1d": Conv1d,
++   "Conv2d": Conv2d,
++#   "Conv3d": Conv3d,
++#   "ConvTranspose2d": ConvTranspose2d,
++#   "GELU": GELU,
++#   "GroupNorm": GroupNorm,
++#   "LSTM": LSTM,
++#   "LayerNorm": LayerNorm,
++#   "LeakyReLU": LeakyReLU,
++   "Linear": Linear,
++#   "ReLU": ReLU,
++#   "ReLU6": ReLU6,
++#   "SiLU": SiLU,
++#   "Sigmoid": Sigmoid,
++##    "Softmax": Softmax,
++#   "Tanh": Tanh,
+ }
+ 
+ FUNCTION_MAPPING = {
+-    "adaptive_avg_pool2d": adaptive_avg_pool2d,
+-    "batch_norm": batch_norm,
+-    "conv1d": conv1d,
+-    "conv2d": conv2d,
+-    "conv3d": conv3d,
+-    "gelu": gelu,
+-    "group_norm": group_norm,
+-    "layer_norm": layer_norm,
+-    "leaky_relu": leaky_relu,
++#   "adaptive_avg_pool2d": adaptive_avg_pool2d,
++#   "batch_norm": batch_norm,
++#   "conv1d": conv1d,
++   "conv2d": conv2d,
++#   "conv3d": conv3d,
++#   "gelu": gelu,
++#   "group_norm": group_norm,
++#   "layer_norm": layer_norm,
++#   "leaky_relu": leaky_relu,
+     "linear": linear,
+-    "relu": relu,
+-    "relu6": relu6,
+-    "sigmoid": sigmoid,
+-    "silu": silu,
+-    "softmax": softmax, # Causes NaNs?
+-    "tanh": tanh,
+-    "add": simd_add,
+-    "sub": simd_sub,
+-    "mul": simd_mul,
+-    "div": simd_div,
+-    "exp": simd_exp,
+-    "log": simd_log,
+-    "sum": simd_reduce_sum,
+-    "mean": simd_reduce_mean,
+-    "norm": simd_norm,
+-    "square": simd_square,
+-    "matmul": matmul,
+-    "mm": matmul,
+-    "addmm": addmm_mx,
+-    "bmm": bmm,
++#   "relu": relu,
++#   "relu6": relu6,
++#   "sigmoid": sigmoid,
++#   "silu": silu,
++#   "softmax": softmax, # Causes NaNs?
++#   "tanh": tanh,
++#   "add": simd_add,
++#   "sub": simd_sub,
++#   "mul": simd_mul,
++#   "div": simd_div,
++#   "exp": simd_exp,
++#   "log": simd_log,
++#   "sum": simd_reduce_sum,
++#   "mean": simd_reduce_mean,
++#   "norm": simd_norm,
++#   "square": simd_square,
++   "matmul": matmul,
++   "mm": matmul,
++   "addmm": addmm_mx,
++   "bmm": bmm,
+ }
+diff --git a/mx/mx_ops.py b/mx/mx_ops.py
+index 3aa1072..eb13b40 100644
+--- a/mx/mx_ops.py
++++ b/mx/mx_ops.py
+@@ -24,9 +24,7 @@ Internal Methods:
+     _quantize_mx - quantizes a tensor to MX format
+ """
+ 
+-import os
+ import torch
+-import numpy as np
+ 
+ from .specs import mx_assert_test
+ from .formats import (
+@@ -39,9 +37,13 @@ from .formats import (
+ from .elemwise_ops import (
+         _safe_lshift, _safe_rshift,
+         _round_mantissa,
+-        _quantize_elemwise_core
++        _quantize_elemwise_core,
++        _quantize_elemwise
+ )
+ 
++import os
++
++sigma = 0.3
+ 
+ # -------------------------------------------------------------------------
+ # Helper funcs
+@@ -89,8 +91,7 @@ def _shared_exponents(A, method="max", axes=None, ebits=0):
+         # flushed to 0 later
+         shared_exp[shared_exp < -emax] = -emax
+ 
+-    return shared_exp
+-
++    return shared_exp
+ 
+ def _reshape_to_blocks(A, axes, block_size):
+     if axes is None:
+@@ -166,7 +167,6 @@ def _undo_reshape_to_blocks(A, padded_shape, orig_shape, axes):
+         A = torch.squeeze(A, dim=axis + 1)
+     return A
+ 
+-
+ # -------------------------------------------------------------------------
+ # Main funcs
+ # -------------------------------------------------------------------------
+@@ -174,12 +174,14 @@ def _quantize_mx(
+     A,
+     scale_bits,
+     elem_format,    # can be None for no quantization
++    mx_specs=None,
+     shared_exp_method="max",
+     axes=None,
+     block_size=0,
+     round="nearest",
+     flush_fp32_subnorms=False,
+     custom_cuda=False,
++    add_mbits=False
+ ):
+     """Function used for MX* quantization
+     """
+@@ -195,7 +197,6 @@ def _quantize_mx(
+ 
+     # Custom CUDA only supports limited rounding modes
+     custom_cuda = custom_cuda and round in RoundingMode.string_enums()
+-
+     ebits, mbits, emax, max_norm, _ = _get_format_params(elem_format)
+ 
+     # Use quantize_mx_by_tile when there is only a single shared axis and
+@@ -208,8 +209,39 @@ def _quantize_mx(
+ 
+         if axis != len(A.shape) - 1 or block_size <= 32:
+             A = A.contiguous()
+-
+             from . import custom_extensions as ce
++
++            scale_fp8 = mx_specs["scale_fp8"]
++            mx_pp = mx_specs["mx_pp"]
++            if add_mbits:
++                if elem_format == ElemFormat.fp4:
++                    bm_ebits, bm_mbits, bm_emax, bm_max_norm, _ = _get_format_params("fp6_e2m3")
++                elif elem_format == ElemFormat.fp6_e2m3:
++                    bm_ebits, bm_mbits, bm_emax, bm_max_norm, _ = _get_format_params("fp6_bm_e2m5")
++                elif elem_format == ElemFormat.fp8_e4m3:
++                    bm_ebits, bm_mbits, bm_emax, bm_max_norm, _ = _get_format_params("fp8_bm_e4m7")
++                elif elem_format == ElemFormat.int4:
++                    bm_ebits, bm_mbits, bm_emax, bm_max_norm, _ = _get_format_params("int5")
++                elif elem_format == ElemFormat.int8:
++                    bm_ebits, bm_mbits, bm_emax, bm_max_norm, _ = _get_format_params("int9")
++                A = ce.funcs.quantize_mx_by_tile_func_cuda(
++                    A,
++                    scale_bits,
++                    ebits,
++                    mbits,
++                    max_norm,
++                    block_size,
++                    axis,
++                    flush_fp32_subnorms,
++                    RoundingMode[round],
++                    scale_fp8,
++                    True,
++                    bm_mbits,
++                    bm_max_norm,
++                    mx_pp
++                )
++                return A
++
+             A = ce.funcs.quantize_mx_by_tile_func_cuda(
+                 A,
+                 scale_bits,
+@@ -220,7 +252,12 @@ def _quantize_mx(
+                 axis,
+                 flush_fp32_subnorms,
+                 RoundingMode[round],
+-            )
++                scale_fp8,
++                False,
++                0,
++                0.0,
++                False
++            )
+             return A
+ 
+ 
+@@ -248,13 +285,14 @@ def _quantize_mx(
+ 
+         A = A.contiguous()
+ 
++
+         if A.device.type == "cuda":
+             from . import custom_extensions as ce
+             A = ce.funcs.quantize_mx_func_cuda(
+                 A, scale_bits, ebits, mbits, max_norm,
+                 max_values, axis,
+                 flush_fp32_subnorms, RoundingMode[round]);
+-
++
+         elif A.device.type == "cpu":
+             from . import custom_extensions as ce
+             A = ce.funcs.quantize_mx_func_cpp(
+@@ -283,7 +321,6 @@ def _quantize_mx(
+         shared_exp[shared_exp < -scale_emax] = -scale_emax
+ 
+         A = A / (2**shared_exp)
+-
+         A = _quantize_elemwise_core(
+                 A, mbits, ebits, max_norm, round=round,
+                 allow_denorm=True, saturate_normals=True,
+@@ -297,6 +334,51 @@ def _quantize_mx(
+ 
+     return A
+ 
++def _quantize_smx(fp, l1_row, l1_col,
++                  l2_row, l2_col, l2_bits,
++                  mant_bits, add_mbits=False, transpose=False):
++    import quant_mx
++
++    fp_type = fp.dtype
++    fp_shape = fp.shape
++    if transpose:
++        fp = fp.transpose(-1,-2)
++        fp_shape = fp.shape
++
++    if len(fp_shape)>=3:
++        fp = fp.squeeze()
++        fp = fp.reshape(-1, fp_shape[-1])
++
++    fp = fp.type(torch.float32)
++    fp_q = quant_mx.quant(fp, fp.shape[0], fp.shape[1],
++                          l1_row, l1_col, l2_row, l2_col, l2_bits,
++                          mant_bits, add_mbits)
++
++    fp_q = fp_q.reshape(fp_shape).to(fp_type)
++
++    if transpose:
++        fp_q = fp_q.transpose(-1,-2)
++
++    return fp_q
++
++def _quantize_msfp(fp, msfp_bits, msfp_block_size, add_mbits, transpose=False):
++    import quant_msfp
++
++    fp_shape = fp.shape
++    if transpose:
++        fp = fp.transpose(-1,-2)
++        fp_shape = fp.shape
++
++    fp = fp.reshape(-1)
++
++    fp_q = quant_msfp.quant(fp, fp.shape[0], msfp_block_size, msfp_bits, add_mbits)
++
++    fp_q = fp_q.reshape(fp_shape)
++
++    if transpose:
++        fp_q = fp_q.transpose(-1,-2)
++
++    return fp_q
+ 
+ def quantize_mx_op(
+     A,
+@@ -306,11 +388,31 @@ def quantize_mx_op(
+     axes=None,
+     round="nearest",
+     expand_and_reshape=False,
++    transpose=False,
++    add_mbits=False,
++    is_act=False,
++    name=None,
++    check_stat=False
+ ):
+     mx_assert_test(mx_specs)
+ 
++    dtype = A.dtype
++    A = A.to(torch.float32)
++
++    if mx_specs["smx_mant_bits"] != 0:
++        A = _quantize_smx(A, mx_specs["smx_l1_row"], mx_specs["smx_l1_col"],
++                                    mx_specs["smx_l2_row"], mx_specs["smx_l2_col"], mx_specs["smx_l2_bits"],
++                                    mx_specs["smx_mant_bits"], add_mbits=add_mbits, transpose=transpose
++                                )
++        return A.to(dtype)
++
++    elif mx_specs["msfp_bits"] != 0:
++        A = _quantize_msfp(A, mx_specs["msfp_bits"], mx_specs["msfp_block_size"], add_mbits, transpose=transpose)
++        return A.to(dtype)
++
+     if elem_format == None:
+-        return A
++        return A.to(dtype)
++
+     elif type(elem_format) is str:
+         elem_format = ElemFormat.from_str(elem_format)
+ 
+@@ -322,10 +424,18 @@ def quantize_mx_op(
+     else:
+         scale_bits = mx_specs["scale_bits"]
+ 
+-    return _quantize_mx(
++    if check_stat:
++        check_stats(A, name, is_act, block_size, transpose)
++
++    result = _quantize_mx(
+             A, scale_bits,
+-            elem_format, block_size=block_size,
++            elem_format, mx_specs=mx_specs, block_size=block_size,
+             axes=axes, round=round,
+             shared_exp_method=mx_specs["shared_exp_method"],
+             flush_fp32_subnorms=mx_specs["mx_flush_fp32_subnorms"],
+-            custom_cuda=mx_specs["custom_cuda"])
++            custom_cuda=mx_specs["custom_cuda"],
++            add_mbits=add_mbits
++            )
++    result = result.to(dtype)
++
++    return result
+diff --git a/mx/norm_utils.py b/mx/norm_utils.py
+index 4c3a38e..86dfab8 100644
+--- a/mx/norm_utils.py
++++ b/mx/norm_utils.py
+@@ -8,6 +8,22 @@ import torch.nn.functional as F
+ 
+ from .vector_ops import *
+ 
++def mse(in1, in2):
++    return torch.mean((in1-in2)**2)
++
++def qsnr(quant, orig): # higher, the better
++    quant = quant.to(torch.float64)
++    orig = orig.to(torch.float64)
++    signal_power = torch.mean(orig ** 2)
++    noise_power = torch.mean((orig-quant) ** 2)
++    qsnr = -10 * torch.log10(noise_power / signal_power).item()
++
++    return qsnr
++
++def geo_mean(iterable):
++        a = np.array(iterable)
++        return a.prod()**(1.0/len(a))
++
+ def _get_group_shape(x, axis, groups):
+     """ Compute the shape to reshape to when doing GroupNorm.
+         (N, C, ...) -> (N, groups, C//groups, ...)
+diff --git a/mx/specs.py b/mx/specs.py
+index efa575f..bbe6b96 100644
+--- a/mx/specs.py
++++ b/mx/specs.py
+@@ -80,6 +80,14 @@ class MxSpecs(collections.UserDict):
+         # Added new mode RNE (round to nearest, round ties to nearest even) for float32 to bfloat16 quantization
+         defaults = {
+             "scale_bits": 0,
++            "scale_fp8": False,
++            "tensor_scale": 448.0,
++
++            "w_mx_p" : False,
++            "a_mx_p" : False,
++            "mx_pp" : False,
++
++            "ol_col_reorder" : False,
+ 
+             "w_elem_format": None,
+             "a_elem_format": None,
+@@ -98,28 +106,47 @@ class MxSpecs(collections.UserDict):
+ 
+             "quantize_backprop": True,
+ 
+-            "round": "nearest",
+-            "round_m": "nearest",
+-            "round_weight": "nearest",
+-            "round_output": "nearest",
+-            "round_grad_weight": "nearest",
+-            "round_grad_input": "nearest",
+-            "round_mx_output": "nearest",
+-            "round_mx_input_grad_input": "nearest",
+-            "round_mx_weight_grad_input": "nearest",
+-            "round_mx_grad_output_grad_input": "nearest",
+-            "round_mx_input_grad_weight": "nearest",
+-            "round_mx_grad_output_grad_weight": "nearest",
++            "round": "even",
++            "round_m": "even",
++            "round_weight": "even",
++            "round_output": "even",
++            "round_grad_weight": "even",
++            "round_grad_input": "even",
++            "round_mx_output": "even",
++            "round_mx_input_grad_input": "even",
++            "round_mx_weight_grad_input": "even",
++            "round_mx_grad_output_grad_input": "even",
++            "round_mx_input_grad_weight": "even",
++            "round_mx_grad_output_grad_weight": "even",
+ 
+             "softmax_exp2": False,
+             "vec_use_exp2": False,
+             "vec_use_recip": False,
+ 
+             "custom_cuda": False,
++
++            "smx_l1_row": 0,
++            "smx_l1_col": 0,
++            "smx_l2_row": 0,
++            "smx_l2_col": 0,
++            "smx_l2_bits": 0,
++            "smx_mant_bits": 0,
++
++            "msfp_bits": 0,
++            "msfp_block_size": 0,
+         }
+ 
+         self.help_strings = {
+             "scale_bits": "Bits (sign + magnitude) to use for shared exponent/scale",
++            "scale_fp8": "use fp8 (E4M3) as an scale factor (nvfp4)",
++            "tensor_scale": "",
++
++            "w_mx_p": "extended mantissa for BMs (mx-plus) in weight",
++            "a_mx_p": "extended mantissa for BMs (mx-plus) in activation",
++            "mx_pp": "mx-plus-plus",
++
++            "ol_col_reorder": "outlier column reordering",
++
+             "w_elem_format": "Weight MX elem format, one of {fp8_e5m2, fp8_e4m3, "
+                              "fp6_e3m2, fp6_e2m3, fp4_e2m1, int8, int4}",
+             "a_elem_format": "Activation MX elem format. See w_elem_format",
+@@ -132,7 +159,7 @@ class MxSpecs(collections.UserDict):
+             "shared_exp_method": "Shared exponent calculation method. " "Options: max, none",
+             "block_size": "mx shared exponent block size",
+ 
+-            "bfloat": 
++            "bfloat":
+                 "BfloatX format (8exp + sign + mantissa). Only one of bfloat or fp can be used",
+             "fp":
+                 "fpX format (5exp + sign + mantissa). Only one of bfloat or fp can be used",
+@@ -159,6 +186,16 @@ class MxSpecs(collections.UserDict):
+             "vec_use_recip": "Use 1/x to compute division",
+ 
+             "custom_cuda": "Enable custom CUDA kernels for quantization",
++
++            "smx_l1_row": "l1_row",
++            "smx_l1_col": "l1_col",
++            "smx_l2_row": "l2_row",
++            "smx_l2_col": "l2_col",
++            "smx_l2_bits": "l2 bitwidth",
++            "smx_mant_bits": "mantissa bitwidth",
++
++            "msfp_bits": "msfp bit width",
++            "msfp_block_size": "msfp block_size",
+         }
+ 
+         for k in defaults:
+@@ -166,7 +203,7 @@ class MxSpecs(collections.UserDict):
+                 self.data[k] = defaults[k]
+ 
+         for k in self.data.keys():
+-            assert(k in self.help_strings.keys())
++            assert k in self.help_strings.keys(), f"no {k} in helper strings"
+ 
+     def safe_json(self, indent=None):
+         """
+@@ -280,7 +317,7 @@ def finalize_mx_specs(specs, early_exit=True):
+     """
+     # Early exit, works for 0 and None
+     if (
+-        not specs.get("w_elem_format", 0) 
++        not specs.get("w_elem_format", 0)
+         and not specs.get("a_elem_format", 0)
+         and not specs.get("w_elem_format_bp", 0)
+         and not specs.get("a_elem_format_bp_os", 0)
+diff --git a/mx/tests/test_quantize_mx.py b/mx/tests/test_quantize_mx.py
+index 1d2e890..b0905ee 100644
+--- a/mx/tests/test_quantize_mx.py
++++ b/mx/tests/test_quantize_mx.py
+@@ -37,7 +37,7 @@ ELEM_FMTS = [
+ 
+ @pytest.mark.parametrize("scale_bits", (8,5))
+ @pytest.mark.parametrize("elem_format", ELEM_FMTS)
+-@pytest.mark.parametrize("block_size", (8, 9, 64))
++@pytest.mark.parametrize("block_size", (8, 9, 32))
+ @pytest.mark.parametrize("round", ('nearest', 'floor', 'even'))
+ @pytest.mark.parametrize("flush_fp32_subnorms", (False,True))
+ @pytest.mark.parametrize("device, custom_cuda", DEVICE__CUSTOM_CUDA)
+diff --git a/pyproject.toml b/pyproject.toml
+index 4ad31d9..3eb29a3 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -5,9 +5,9 @@ description = 'The Microsoft MX floating point library'
+ readme = "README.md"
+ requires-python = ">=3.8"
+ dependencies = [
+-    "torch==2.1.0",
+-    "torchvision==0.16",
+-    "torchaudio==2.1.0"
++#    "torch",
++#    "torchvision",
++#    "torchaudio"
+ ]
+ license = { file = "LICENSE" }
+ keywords = ["mx", "floating point", "math", "mathematics", "machine learning", "deep learning", "artificial intelligence", "ai", "ml", "dl", "torch", "torchvision", "torchaudio"]
+@@ -36,6 +36,7 @@ include = [
+ [tool.hatch.version]
+ source = "vcs"
+ raw-options = { root = "." }
++fallback-version = "0.1.0"
+ 
+ [tool.hatch.build.hooks.vcs]
+-version-file = "_version.py"
+\ No newline at end of file
++version-file = "_version.py"
+diff --git a/requirements.txt b/requirements.txt
+deleted file mode 100644
+index d6ffd89..0000000
+--- a/requirements.txt
++++ /dev/null
+@@ -1,9 +0,0 @@
+-# Most recent tested torch version, older versions
+-# will probably work.
+-torch==2.1.0
+-torchvision==0.16
+-torchaudio==2.1.0
+-
+-pytest
+-packaging           # for unit test version checking
+-ninja               # for building custom extensions

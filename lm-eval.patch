@@ -1,0 +1,231 @@
+diff --git a/lm_eval/models/gpt2.py b/lm_eval/models/gpt2.py
+index 77fa415e..6c6fcb68 100644
+--- a/lm_eval/models/gpt2.py
++++ b/lm_eval/models/gpt2.py
+@@ -2,7 +2,15 @@ import torch
+ import transformers
+ from typing import Optional, Union
+ from lm_eval.base import BaseLM
++from mx import mx_mapping, finalize_mx_specs
+ 
++mx_specs_base = {
++    "scale_bits": 8,
++    "block_size": 32,
++    "bfloat": 16,
++    "quantize_backprop": False,
++    "custom_cuda": True,
++}
+ 
+ def _get_dtype(
+     dtype: Union[str, torch.dtype]
+@@ -15,7 +23,6 @@ def _get_dtype(
+         _torch_dtype = dtype
+     return _torch_dtype
+ 
+-
+ class HFLM(BaseLM):
+ 
+     _DEFAULT_MAX_LENGTH = 2048
+@@ -34,6 +41,7 @@ class HFLM(BaseLM):
+         load_in_8bit: Optional[bool] = False,
+         trust_remote_code: Optional[bool] = False,
+         dtype: Optional[Union[str, torch.dtype]]="auto",
++        scheme="base",
+     ):
+         super().__init__()
+ 
+@@ -82,6 +90,64 @@ class HFLM(BaseLM):
+             revision = revision + ("/" + subfolder if subfolder is not None else "")
+ 
+             # Initialize new model and tokenizer instances
++            global mx_specs_base
++
++            if scheme=="base":
++                mx_specs=None
++            else:
++                mx_specs = mx_specs_base
++                if scheme=="mxfp4":
++                    mx_specs["a_elem_format"] = "fp4"
++                    mx_specs["w_elem_format"] = "fp4"
++                elif scheme=="mxfp4+":
++                    mx_specs["a_elem_format"] = "fp4"
++                    mx_specs["w_elem_format"] = "fp4"
++                    mx_specs["a_mx_p"] = True
++                    mx_specs["w_mx_p"] = True
++                elif scheme=="mxfp4++":
++                    mx_specs["a_elem_format"] = "fp4"
++                    mx_specs["w_elem_format"] = "fp4"
++                    mx_specs["a_mx_p"] = True
++                    mx_specs["w_mx_p"] = True
++                    mx_specs["mx_pp"] = True
++                elif scheme=="mxfp4_a+":
++                    mx_specs["a_elem_format"] = "fp4"
++                    mx_specs["w_elem_format"] = "fp4"
++                    mx_specs["a_mx_p"] = True
++                elif scheme=="mxfp6":
++                    mx_specs["a_elem_format"] = "fp6_e2m3"
++                    mx_specs["w_elem_format"] = "fp6_e2m3"
++                elif scheme=="mxfp6+":
++                    mx_specs["a_elem_format"] = "fp6_e2m3"
++                    mx_specs["w_elem_format"] = "fp6_e2m3"
++                    mx_specs["a_mx_p"] = True
++                    mx_specs["w_mx_p"] = True
++                elif scheme=="mxfp8":
++                    mx_specs["a_elem_format"] = "fp8_e4m3"
++                    mx_specs["w_elem_format"] = "fp8_e4m3"
++                elif scheme=="mxfp8+":
++                    mx_specs["a_elem_format"] = "fp8_e4m3"
++                    mx_specs["w_elem_format"] = "fp8_e4m3"
++                    mx_specs["a_mx_p"] = True
++                    mx_specs["w_mx_p"] = True
++                elif scheme=="nvfp4":
++                    mx_specs["a_elem_format"] = "fp4"
++                    mx_specs["w_elem_format"] = "fp4"
++                    mx_specs["block_size"] = 16
++                    mx_specs["scale_fp8"] = True
++                elif scheme=="nvfp4+":
++                    mx_specs = mx_specs_base
++                    mx_specs["a_elem_format"] = "fp4"
++                    mx_specs["w_elem_format"] = "fp4"
++                    mx_specs["a_mx_p"] = True
++                    mx_specs["w_mx_p"] = True
++                    mx_specs["block_size"] = 16
++                    mx_specs["scale_fp8"] = True
++                else:
++                    raise ValueError
++                mx_specs = finalize_mx_specs(mx_specs)
++                mx_mapping.inject_pyt_ops(mx_specs)
++
+             self.model = transformers.AutoModelForCausalLM.from_pretrained(
+                     pretrained,
+                     load_in_8bit=load_in_8bit,
+@@ -89,12 +155,23 @@ class HFLM(BaseLM):
+                     revision=revision,
+                     torch_dtype=_get_dtype(dtype),
+                     trust_remote_code=trust_remote_code,
++                    use_cache=False,
++                    _attn_implementation="eager",
+                     ).to(self.device)
+-            self.tokenizer = transformers.AutoTokenizer.from_pretrained(
+-                    tokenizer if tokenizer else pretrained,
+-                    revision=revision,
+-                    trust_remote_code=trust_remote_code,
+-                    )
++
++            try:
++                self.tokenizer = transformers.AutoTokenizer.from_pretrained(
++                        tokenizer if tokenizer else pretrained,
++                        revision=revision,
++                        trust_remote_code=trust_remote_code,
++                        )
++            except:
++                from transformers import LlamaTokenizer
++                self.tokenizer = LlamaTokenizer.from_pretrained(
++                        tokenizer if tokenizer else pretrained,
++                        revision=revision,
++                        trust_remote_code=trust_remote_code,
++                        )
+ 
+         else:
+             raise TypeError('Parameter pretrained should be of type str or transformers.PreTrainedModel')
+diff --git a/lm_eval/models/huggingface.py b/lm_eval/models/huggingface.py
+index a68b1df4..ae56771f 100644
+--- a/lm_eval/models/huggingface.py
++++ b/lm_eval/models/huggingface.py
+@@ -12,6 +12,15 @@ from transformers import BatchEncoding
+ 
+ from lm_eval import utils
+ from lm_eval.base import BaseLM
++from mx import mx_mapping, finalize_mx_specs
++
++mx_specs_base = {
++    "scale_bits": 8,
++    "block_size": 32,
++    "bfloat": 16,
++    "quantize_backprop": False,
++    "custom_cuda": True,
++}
+ 
+ TokenSequence = Union[List[int], torch.LongTensor, torch.Tensor, BatchEncoding]
+ 
+@@ -93,6 +102,7 @@ class HuggingFaceAutoLM(BaseLM):
+         gptq_use_triton: Optional[bool] = False,
+         bnb_4bit_quant_type: Optional[str] = None,
+         bnb_4bit_compute_dtype: Optional[Union[str, torch.dtype]] = None,
++        scheme="base",
+     ):
+         """Initializes a HuggingFace `AutoModel` and `AutoTokenizer` for evaluation.
+         Args:
+@@ -241,6 +251,64 @@ class HuggingFaceAutoLM(BaseLM):
+         self.model.eval()
+         torch.set_grad_enabled(False)
+ 
++        global mx_specs_base
++
++        if scheme=="base":
++            mx_specs=None
++        else:
++            mx_specs = mx_specs_base
++            if scheme=="mxfp4":
++                mx_specs["a_elem_format"] = "fp4"
++                mx_specs["w_elem_format"] = "fp4"
++            elif scheme=="mxfp4+":
++                mx_specs["a_elem_format"] = "fp4"
++                mx_specs["w_elem_format"] = "fp4"
++                mx_specs["a_mx_p"] = True
++                mx_specs["w_mx_p"] = True
++            elif scheme=="mxfp4++":
++                mx_specs["a_elem_format"] = "fp4"
++                mx_specs["w_elem_format"] = "fp4"
++                mx_specs["a_mx_p"] = True
++                mx_specs["w_mx_p"] = True
++                mx_specs["mx_pp"] = True
++            elif scheme=="mxfp4_a+":
++                mx_specs["a_elem_format"] = "fp4"
++                mx_specs["w_elem_format"] = "fp4"
++                mx_specs["a_mx_p"] = True
++            elif scheme=="mxfp6":
++                mx_specs["a_elem_format"] = "fp6_e2m3"
++                mx_specs["w_elem_format"] = "fp6_e2m3"
++            elif scheme=="mxfp6+":
++                mx_specs["a_elem_format"] = "fp6_e2m3"
++                mx_specs["w_elem_format"] = "fp6_e2m3"
++                mx_specs["a_mx_p"] = True
++                mx_specs["w_mx_p"] = True
++            elif scheme=="mxfp8":
++                mx_specs["a_elem_format"] = "fp8_e4m3"
++                mx_specs["w_elem_format"] = "fp8_e4m3"
++            elif scheme=="mxfp8+":
++                mx_specs["a_elem_format"] = "fp8_e4m3"
++                mx_specs["w_elem_format"] = "fp8_e4m3"
++                mx_specs["a_mx_p"] = True
++                mx_specs["w_mx_p"] = True
++            elif scheme=="nvfp4":
++                mx_specs["a_elem_format"] = "fp4"
++                mx_specs["w_elem_format"] = "fp4"
++                mx_specs["block_size"] = 16
++                mx_specs["scale_fp8"] = True
++            elif scheme=="nvfp4+":
++                mx_specs = mx_specs_base
++                mx_specs["a_elem_format"] = "fp4"
++                mx_specs["w_elem_format"] = "fp4"
++                mx_specs["a_mx_p"] = True
++                mx_specs["w_mx_p"] = True
++                mx_specs["block_size"] = 16
++                mx_specs["scale_fp8"] = True
++            else:
++                raise ValueError
++            mx_specs = finalize_mx_specs(mx_specs)
++            mx_mapping.inject_pyt_ops(mx_specs)
++
+         self._device = device
+         if use_accelerate and "lm_head" in self.model.hf_device_map:
+             # `accelerate` can place `lm_head` weights on a different device than
+@@ -292,6 +360,7 @@ class HuggingFaceAutoLM(BaseLM):
+                 load_in_8bit=load_in_8bit,
+                 trust_remote_code=trust_remote_code,
+                 torch_dtype=torch_dtype,
++                _attn_implementation="eager",
+                 **model_kwargs,
+             )
+         else:
